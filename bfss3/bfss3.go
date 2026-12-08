@@ -85,13 +85,13 @@ func init() {
 			opts = append(opts, config.WithBaseEndpoint(s))
 		}
 		if s := query.Get("max_retries"); s != "" {
-			maxRetries, err := strconv.ParseInt(s, 10, 64)
+			maxRetries, err := strconv.Atoi(s)
 			if err != nil {
 				return nil, err
 			}
 			opts = append(opts, config.WithRetryer(func() aws.Retryer {
 				return retry.NewStandard(func(o *retry.StandardOptions) {
-					o.MaxAttempts = int(maxRetries) + 1 // MaxAttempts counts the first try
+					o.MaxAttempts = maxRetries + 1 // MaxAttempts counts the first try
 				})
 			}))
 		}
