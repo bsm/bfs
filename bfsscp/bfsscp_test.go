@@ -4,158 +4,189 @@ import (
 	"context"
 	"errors"
 	"net"
+	"reflect"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/bsm/bfs"
 	"github.com/bsm/bfs/bfsscp"
 	"github.com/bsm/bfs/testdata/lint"
-	. "github.com/bsm/ginkgo/v2"
-	. "github.com/bsm/gomega"
 	"golang.org/x/crypto/ssh"
 )
 
-const (
-	serverAddr = "127.0.0.1:7022"
-)
+const serverAddr = "127.0.0.1:7022"
 
-var _ = Describe("Bucket", func() {
-	var opts lint.Options
-	var ctx = context.Background()
+func Test(t *testing.T) {
+	bucket := newBucket(t)
 
-	BeforeEach(func() {
-		prefix := "x/" + strconv.FormatInt(time.Now().UnixNano(), 10)
-		subject, err := bfsscp.New(serverAddr, &bfsscp.Config{Prefix: prefix, Username: "root", Password: "root"})
-		Expect(err).NotTo(HaveOccurred())
+	t.Run("common", func(t *testing.T) {
+		lint.Common(t, bucket, lint.Supports{})
+	})
+}
 
-		opts = lint.Options{
-			Subject: subject,
+func TestConnect(t *testing.T) {
+	skipWithoutServer(t)
+
+	bucket, err := bfs.Connect(t.Context(), "scp://root:root@127.0.0.1:7022/~/prefix?tmpdir=test")
+	if err != nil {
+		t.Fatal("Unexpected error", err)
+	}
+	if err := bucket.Close(); err != nil {
+		t.Error("Unexpected error", err)
+	}
+}
+
+func TestConnect_absoluteAndRelativePaths(t *testing.T) {
+	skipWithoutServer(t)
+	ctx := t.Context()
+
+	bucket, err := bfs.Connect(ctx, "scp://root:root@127.0.0.1:7022/~/prefix")
+	if err != nil {
+		t.Fatal("Unexpected error", err)
+	}
+	if err := bfs.WriteObject(ctx, bucket, "test", nil, nil); err != nil {
+		t.Fatal("Unexpected error", err)
+	}
+	if _, err := bucket.Head(ctx, "test"); err != nil {
+		t.Fatal("Unexpected error", err)
+	}
+	if err := bucket.Close(); err != nil {
+		t.Fatal("Unexpected error", err)
+	}
+
+	bucket, err = bfs.Connect(ctx, "scp://root:root@127.0.0.1:7022/prefix")
+	if err != nil {
+		t.Fatal("Unexpected error", err)
+	}
+	defer bucket.Close()
+
+	if _, err := bucket.Head(ctx, "test"); err != bfs.ErrNotFound {
+		t.Errorf("Expected %v, got %v", bfs.ErrNotFound, err)
+	}
+}
+
+func TestBucket_Glob_relativeToPrefix(t *testing.T) {
+	bucket := newBucket(t)
+	ctx := t.Context()
+
+	for _, name := range []string{"top.txt", "logs/a.log", "cfg/x.json"} {
+		if err := bfs.WriteObject(ctx, bucket, name, nil, nil); err != nil {
+			t.Fatal("Unexpected error", err)
 		}
-	})
+	}
 
-	It("should register scp scheme", func() {
-		subject, err := bfs.Connect(ctx, "scp://root:root@127.0.0.1:7022/~/prefix?tmpdir=test")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(subject.Close()).To(Succeed())
-	})
-
-	It("should allow for absolute and relative paths", func() {
-		subject, err := bfs.Connect(ctx, "scp://root:root@127.0.0.1:7022/~/prefix")
-		Expect(err).NotTo(HaveOccurred())
-
-		file, err := subject.Create(ctx, "test", nil)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(file.Commit()).To(Succeed())
-
-		info, err := subject.Head(ctx, "test")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(info).NotTo(BeNil())
-
-		Expect(subject.Close()).To(Succeed())
-
-		subject, err = bfs.Connect(ctx, "scp://root:root@127.0.0.1:7022/prefix")
-		Expect(err).NotTo(HaveOccurred())
-
-		info, err = subject.Head(ctx, "test")
-		Expect(err).To(Equal(bfs.ErrNotFound))
-		Expect(info).To(BeNil())
-
-		Expect(subject.Close()).To(Succeed())
-	})
-
-	Context("defaults", lint.Lint(&opts))
-
-	It("should glob names relative to the prefix", func() {
-		subject := opts.Subject
-		Expect(bfs.WriteObject(ctx, subject, "top.txt", nil, nil)).To(Succeed())
-		Expect(bfs.WriteObject(ctx, subject, "logs/a.log", nil, nil)).To(Succeed())
-		Expect(bfs.WriteObject(ctx, subject, "cfg/x.json", nil, nil)).To(Succeed())
-
-		Expect(glob(subject, "**/*.log")).To(ConsistOf("logs/a.log"))
-		Expect(glob(subject, "{top,cfg/x}.*")).To(ConsistOf("top.txt", "cfg/x.json"))
-		Expect(glob(subject, "*/*")).To(ConsistOf("logs/a.log", "cfg/x.json"))
-
-		for _, name := range glob(subject, "logs/**") {
-			Expect(subject.Remove(ctx, name)).To(Succeed())
+	tests := []struct {
+		pattern string
+		exp     []string
+	}{
+		{"**/*.log", []string{"logs/a.log"}},
+		{"{top,cfg/x}.*", []string{"cfg/x.json", "top.txt"}},
+		{"*/*", []string{"cfg/x.json", "logs/a.log"}},
+	}
+	for _, tc := range tests {
+		if got := glob(t, bucket, tc.pattern); !reflect.DeepEqual(tc.exp, got) {
+			t.Errorf("Glob(%q): expected %v, got %v", tc.pattern, tc.exp, got)
 		}
-		Expect(glob(subject, "**")).To(ConsistOf("top.txt", "cfg/x.json"))
+	}
+
+	for _, name := range glob(t, bucket, "logs/**") {
+		if err := bucket.Remove(ctx, name); err != nil {
+			t.Fatal("Unexpected error", err)
+		}
+	}
+	if exp, got := []string{"cfg/x.json", "top.txt"}, glob(t, bucket, "**"); !reflect.DeepEqual(exp, got) {
+		t.Errorf("Expected %v, got %v", exp, got)
+	}
+}
+
+func TestBucket_Head_directory(t *testing.T) {
+	bucket := newBucket(t)
+	ctx := t.Context()
+
+	if err := bfs.WriteObject(ctx, bucket, "dir/a.txt", nil, nil); err != nil {
+		t.Fatal("Unexpected error", err)
+	}
+	if _, err := bucket.Head(ctx, "dir"); err != bfs.ErrNotFound {
+		t.Errorf("Expected %v, got %v", bfs.ErrNotFound, err)
+	}
+}
+
+func TestNew_nilConfig(t *testing.T) {
+	// Must not panic, whether the server runs or not.
+	if b, err := bfsscp.New(serverAddr, nil); err == nil {
+		_ = b.Close()
+	}
+}
+
+func TestNew_hostKeyCallback(t *testing.T) {
+	skipWithoutServer(t)
+
+	_, err := bfsscp.New(serverAddr, &bfsscp.Config{
+		Username: "root",
+		Password: "root",
+		HostKeyCallback: func(string, net.Addr, ssh.PublicKey) error {
+			return errors.New("unknown host")
+		},
 	})
+	if err == nil || !strings.Contains(err.Error(), "unknown host") {
+		t.Errorf("Expected an unknown host error, got %v", err)
+	}
+}
 
-	It("should not head directories", func() {
-		Expect(bfs.WriteObject(ctx, opts.Subject, "dir/a.txt", nil, nil)).To(Succeed())
+// newBucket returns a bucket with a unique prefix, which is removed when the
+// test ends.
+func newBucket(t *testing.T) bfs.Bucket {
+	t.Helper()
+	skipWithoutServer(t)
 
-		_, err := opts.Subject.Head(ctx, "dir")
-		Expect(err).To(Equal(bfs.ErrNotFound))
+	prefix := "x/" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	bucket, err := bfsscp.New(serverAddr, &bfsscp.Config{Prefix: prefix, Username: "root", Password: "root"})
+	if err != nil {
+		t.Fatal("Unexpected error", err)
+	}
+	t.Cleanup(func() {
+		if err := bfs.RemoveAll(context.Background(), bucket, "**"); err != nil {
+			t.Error("Unexpected error", err)
+		}
+		_ = bucket.Close()
 	})
+	return bucket
+}
 
-	It("should not panic without a config", func() {
-		Expect(func() { _, _ = bfsscp.New(serverAddr, nil) }).NotTo(Panic())
-	})
+// skipWithoutServer skips the test if the SSH server is not running.
+func skipWithoutServer(t *testing.T) {
+	t.Helper()
 
-	It("should check host keys", func() {
-		_, err := bfsscp.New(serverAddr, &bfsscp.Config{
-			Username: "root",
-			Password: "root",
-			HostKeyCallback: func(string, net.Addr, ssh.PublicKey) error {
-				return errors.New("unknown host")
-			},
-		})
-		Expect(err).To(MatchError(ContainSubstring("unknown host")))
-	})
-})
+	b, err := bfsscp.New(serverAddr, &bfsscp.Config{Username: "root", Password: "root"})
+	if err != nil {
+		t.Skip("skipping test, no sandbox access:", err)
+	}
+	defer b.Close()
 
-func glob(b bfs.Bucket, pattern string) []string {
-	it, err := b.Glob(context.Background(), pattern)
-	Expect(err).NotTo(HaveOccurred())
+	if _, err := b.Head(t.Context(), "____"); err != bfs.ErrNotFound {
+		t.Skip("skipping test, no sandbox access:", err)
+	}
+}
+
+func glob(t *testing.T, bucket bfs.Bucket, pattern string) []string {
+	t.Helper()
+
+	it, err := bucket.Glob(t.Context(), pattern)
+	if err != nil {
+		t.Fatal("Unexpected error", err)
+	}
 	defer it.Close()
 
 	var names []string
 	for it.Next() {
 		names = append(names, it.Name())
 	}
-	Expect(it.Error()).NotTo(HaveOccurred())
+	if err := it.Error(); err != nil {
+		t.Fatal("Unexpected error", err)
+	}
+	slices.Sort(names)
 	return names
 }
-
-// ------------------------------------------------------------------------
-
-func TestSuite(t *testing.T) {
-	if err := sandboxCheck(); err != nil {
-		t.Skipf("skipping test, no sandbox access: %v", err)
-		return
-	}
-
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "bfs/bfsscp")
-}
-
-func sandboxCheck() error {
-	ctx := context.Background()
-	b, err := bfsscp.New(serverAddr, &bfsscp.Config{Username: "root", Password: "root"})
-	if err != nil {
-		return err
-	}
-	defer b.Close()
-
-	if _, err := b.Head(ctx, "____"); err != bfs.ErrNotFound {
-		return err
-	}
-	return nil
-}
-
-var _ = AfterSuite(func() {
-	ctx := context.Background()
-	b, err := bfsscp.New(serverAddr, &bfsscp.Config{Prefix: "x/", Username: "root", Password: "root"})
-	Expect(err).NotTo(HaveOccurred())
-	defer b.Close()
-
-	it, err := b.Glob(ctx, "**")
-	Expect(err).NotTo(HaveOccurred())
-	defer it.Close()
-
-	for it.Next() {
-		Expect(b.Remove(ctx, it.Name())).To(Succeed())
-	}
-	Expect(it.Error()).NotTo(HaveOccurred())
-})

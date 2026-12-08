@@ -3,97 +3,97 @@ package bfsftp_test
 import (
 	"context"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/bsm/bfs"
 	"github.com/bsm/bfs/bfsftp"
 	"github.com/bsm/bfs/testdata/lint"
-	. "github.com/bsm/ginkgo/v2"
-	. "github.com/bsm/gomega"
 )
 
-const (
-	serverAddr = "127.0.0.1:7021"
-)
+const serverAddr = "127.0.0.1:7021"
 
-var _ = Describe("Bucket", func() {
-	var opts lint.Options
+func Test(t *testing.T) {
+	bucket := newBucket(t)
 
-	BeforeEach(func() {
-		prefix := "x/" + strconv.FormatInt(time.Now().UnixNano(), 10)
-		subject, err := bfsftp.New(serverAddr, &bfsftp.Config{Prefix: prefix, Username: "ftpuser", Password: "ftppass"})
-		Expect(err).NotTo(HaveOccurred())
-
-		opts = lint.Options{
-			Subject: subject,
-		}
+	t.Run("common", func(t *testing.T) {
+		lint.Common(t, bucket, lint.Supports{})
 	})
-
-	Context("defaults", lint.Lint(&opts))
-
-	It("should head the requested file", func() {
-		ctx := context.Background()
-		Expect(bfs.WriteObject(ctx, opts.Subject, "a.txt", []byte("a"), nil)).To(Succeed())
-		Expect(bfs.WriteObject(ctx, opts.Subject, "b.txt", []byte("bbbbb"), nil)).To(Succeed())
-
-		info, err := opts.Subject.Head(ctx, "b.txt")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(info.Size).To(Equal(int64(5)))
-	})
-
-	It("should buffer writes in tmpdir", func() {
-		dir := GinkgoT().TempDir()
-		subject, err := bfsftp.New(serverAddr, &bfsftp.Config{TempDir: dir, Username: "ftpuser", Password: "ftppass"})
-		Expect(err).NotTo(HaveOccurred())
-		defer subject.Close()
-
-		w, err := subject.Create(context.Background(), "x/tmpdir.txt", nil)
-		Expect(err).NotTo(HaveOccurred())
-		defer w.Discard()
-
-		Expect(w.(interface{ Name() string }).Name()).To(HavePrefix(dir))
-	})
-})
-
-// ------------------------------------------------------------------------
-
-func TestSuite(t *testing.T) {
-	if err := sandboxCheck(); err != nil {
-		t.Skipf("skipping test, no sandbox access: %v", err)
-		return
-	}
-
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "bfs/bfsftp")
 }
 
-func sandboxCheck() error {
-	ctx := context.Background()
+func TestBucket_Head(t *testing.T) {
+	bucket := newBucket(t)
+	ctx := t.Context()
+
+	if err := bfs.WriteObject(ctx, bucket, "a.txt", []byte("a"), nil); err != nil {
+		t.Fatal("Unexpected error", err)
+	}
+	if err := bfs.WriteObject(ctx, bucket, "b.txt", []byte("bbbbb"), nil); err != nil {
+		t.Fatal("Unexpected error", err)
+	}
+
+	info, err := bucket.Head(ctx, "b.txt")
+	if err != nil {
+		t.Fatal("Unexpected error", err)
+	}
+	if exp, got := int64(5), info.Size; exp != got {
+		t.Errorf("Expected %d, got %d", exp, got)
+	}
+}
+
+func TestBucket_Create_tempDir(t *testing.T) {
+	skipWithoutServer(t)
+
+	dir := t.TempDir()
+	bucket, err := bfsftp.New(serverAddr, &bfsftp.Config{TempDir: dir, Username: "ftpuser", Password: "ftppass"})
+	if err != nil {
+		t.Fatal("Unexpected error", err)
+	}
+	defer bucket.Close()
+
+	w, err := bucket.Create(t.Context(), "x/tmpdir.txt", nil)
+	if err != nil {
+		t.Fatal("Unexpected error", err)
+	}
+	defer w.Discard()
+
+	if name := w.(interface{ Name() string }).Name(); !strings.HasPrefix(name, dir) {
+		t.Errorf("Expected %q to start with %q", name, dir)
+	}
+}
+
+// newBucket returns a bucket with a unique prefix, which is removed when the
+// test ends.
+func newBucket(t *testing.T) bfs.Bucket {
+	t.Helper()
+	skipWithoutServer(t)
+
+	prefix := "x/" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	bucket, err := bfsftp.New(serverAddr, &bfsftp.Config{Prefix: prefix, Username: "ftpuser", Password: "ftppass"})
+	if err != nil {
+		t.Fatal("Unexpected error", err)
+	}
+	t.Cleanup(func() {
+		if err := bfs.RemoveAll(context.Background(), bucket, "**"); err != nil {
+			t.Error("Unexpected error", err)
+		}
+		_ = bucket.Close()
+	})
+	return bucket
+}
+
+// skipWithoutServer skips the test if the FTP server is not running.
+func skipWithoutServer(t *testing.T) {
+	t.Helper()
+
 	b, err := bfsftp.New(serverAddr, &bfsftp.Config{Username: "ftpuser", Password: "ftppass"})
 	if err != nil {
-		return err
+		t.Skip("skipping test, no sandbox access:", err)
 	}
 	defer b.Close()
 
-	if _, err := b.Head(ctx, "____"); err != bfs.ErrNotFound {
-		return err
+	if _, err := b.Head(t.Context(), "____"); err != bfs.ErrNotFound {
+		t.Skip("skipping test, no sandbox access:", err)
 	}
-	return nil
 }
-
-var _ = AfterSuite(func() {
-	ctx := context.Background()
-	b, err := bfsftp.New(serverAddr, &bfsftp.Config{Prefix: "x/", Username: "ftpuser", Password: "ftppass"})
-	Expect(err).NotTo(HaveOccurred())
-	defer b.Close()
-
-	it, err := b.Glob(ctx, "**")
-	Expect(err).NotTo(HaveOccurred())
-	defer it.Close()
-
-	for it.Next() {
-		Expect(b.Remove(ctx, it.Name())).To(Succeed())
-	}
-	Expect(it.Error()).NotTo(HaveOccurred())
-})

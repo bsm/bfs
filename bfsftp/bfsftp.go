@@ -22,6 +22,7 @@ package bfsftp
 
 import (
 	"context"
+	"io"
 	"net/textproto"
 	"net/url"
 	"os"
@@ -30,7 +31,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bmatcuk/doublestar/v3"
+	"github.com/bmatcuk/doublestar/v4"
 	"github.com/bsm/bfs"
 	"github.com/bsm/bfs/internal"
 	"github.com/jlaffaye/ftp"
@@ -162,12 +163,38 @@ func (b *bucket) Head(_ context.Context, name string) (*bfs.MetaInfo, error) {
 }
 
 // Open implements bfs.Bucket.
+//
+// It downloads the whole file into a temp file first. An FTP connection runs
+// one transfer at a time, so streaming straight from the server would block
+// every other call on the bucket until the reader is closed.
 func (b *bucket) Open(_ context.Context, name string) (bfs.Reader, error) {
-	rc, err := b.conn.Retr(b.withPrefix(name))
+	f, err := os.CreateTemp(b.config.TempDir, "bfs-ftp")
 	if err != nil {
+		return nil, err
+	}
+	r := &reader{File: f}
+
+	if err := b.download(f, b.withPrefix(name)); err != nil {
+		_ = r.Close()
 		return nil, normError(err)
 	}
-	return rc, nil
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = r.Close()
+		return nil, err
+	}
+	return r, nil
+}
+
+func (b *bucket) download(w io.Writer, name string) error {
+	resp, err := b.conn.Retr(name)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(w, resp)
+	if cerr := resp.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // Create implements bfs.Bucket.
@@ -324,6 +351,21 @@ func (w *writer) Commit() error {
 
 		err = w.bucket.conn.Stor(fullName, file)
 	})
+	return err
+}
+
+// --------------------------------------------------------------------
+
+// reader reads a downloaded temp file and removes it on Close.
+type reader struct {
+	*os.File
+}
+
+func (r *reader) Close() error {
+	err := r.File.Close()
+	if rerr := os.Remove(r.Name()); err == nil {
+		err = rerr
+	}
 	return err
 }
 
