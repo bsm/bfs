@@ -49,7 +49,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
-	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	tmtypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
@@ -163,7 +164,7 @@ type bucket struct {
 	*s3.Client
 	bucket   string
 	config   *Config
-	uploader *manager.Uploader //nolint:staticcheck // TODO: move to feature/s3/transfermanager
+	uploader *transfermanager.Client
 }
 
 // New initiates an bfs.Bucket backed by S3.
@@ -177,7 +178,16 @@ func New(ctx context.Context, name string, c *Config, optFns ...func(*s3.Options
 	}
 
 	client := s3.NewFromConfig(*cfg.AWS, optFns...)
-	uploader := manager.NewUploader(client) //nolint:staticcheck // TODO: move to feature/s3/transfermanager
+	uploader := transfermanager.New(client, func(o *transfermanager.Options) {
+		// The uploader overrides the client's checksum setting on every call.
+		// Keep the client's own, so WhenRequired still works for S3-compatible
+		// stores that reject the default checksums.
+		o.RequestChecksumCalculation = client.Options().RequestChecksumCalculation
+
+		// Abort a failed multipart upload even if ctx is cancelled, so its
+		// parts are not left behind (S3 keeps and bills them).
+		o.FailTimeout = time.Minute
+	})
 
 	return &bucket{
 		Client:   client,
@@ -349,15 +359,15 @@ func (w *writer) Commit() error {
 		defer file.Close()
 
 		// Upload file
-		_, err = w.bucket.uploader.Upload(w.ctx, &s3.PutObjectInput{ //nolint:staticcheck // TODO: move to feature/s3/transfermanager
+		_, err = w.bucket.uploader.UploadObject(w.ctx, &transfermanager.UploadObjectInput{
 			Bucket:               aws.String(w.bucket.bucket),
 			Key:                  aws.String(w.bucket.withPrefix(w.name)),
 			Body:                 file,
 			ContentType:          aws.String(w.opts.GetContentType()),
 			Metadata:             w.opts.GetMetadata(),
-			ACL:                  types.ObjectCannedACL(w.bucket.config.ACL),
+			ACL:                  tmtypes.ObjectCannedACL(w.bucket.config.ACL),
 			GrantFullControl:     strPresence(w.bucket.config.GrantFullControl),
-			ServerSideEncryption: types.ServerSideEncryption(w.bucket.config.SSE),
+			ServerSideEncryption: tmtypes.ServerSideEncryption(w.bucket.config.SSE),
 		})
 	})
 
