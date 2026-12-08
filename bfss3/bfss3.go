@@ -163,7 +163,7 @@ type bucket struct {
 	*s3.Client
 	bucket   string
 	config   *Config
-	uploader *manager.Uploader
+	uploader *manager.Uploader //nolint:staticcheck // TODO: move to feature/s3/transfermanager
 }
 
 // New initiates an bfs.Bucket backed by S3.
@@ -177,7 +177,7 @@ func New(ctx context.Context, name string, c *Config, optFns ...func(*s3.Options
 	}
 
 	client := s3.NewFromConfig(*cfg.AWS, optFns...)
-	uploader := manager.NewUploader(client)
+	uploader := manager.NewUploader(client) //nolint:staticcheck // TODO: move to feature/s3/transfermanager
 
 	return &bucket{
 		Client:   client,
@@ -349,7 +349,7 @@ func (w *writer) Commit() error {
 		defer file.Close()
 
 		// Upload file
-		_, err = w.bucket.uploader.Upload(w.ctx, &s3.PutObjectInput{
+		_, err = w.bucket.uploader.Upload(w.ctx, &s3.PutObjectInput{ //nolint:staticcheck // TODO: move to feature/s3/transfermanager
 			Bucket:               aws.String(w.bucket.bucket),
 			Key:                  aws.String(w.bucket.withPrefix(w.name)),
 			Body:                 file,

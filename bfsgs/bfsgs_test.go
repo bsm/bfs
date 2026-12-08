@@ -8,83 +8,31 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bsm/bfs"
 	"github.com/bsm/bfs/bfsgs"
 	"github.com/bsm/bfs/testdata/lint"
 	"google.golang.org/api/option"
-
-	. "github.com/bsm/ginkgo/v2"
-	. "github.com/bsm/gomega"
 )
 
 const bucketName = "bsm-bfs-unittest"
 
-var _ = Describe("Bucket", func() {
-	var opts lint.Options
+func Test(t *testing.T) {
+	skipWithoutBucket(t)
 
-	BeforeEach(func() {
-		ctx := context.Background()
-
-		prefix := "x/" + strconv.FormatInt(time.Now().UnixNano(), 10)
-		subject, err := bfsgs.New(ctx, bucketName, &bfsgs.Config{Prefix: prefix})
-		Expect(err).NotTo(HaveOccurred())
-
-		readonly, err := bfsgs.New(ctx, bucketName, &bfsgs.Config{Prefix: "m/"})
-		Expect(err).NotTo(HaveOccurred())
-
-		opts = lint.Options{
-			Subject:  subject,
-			Readonly: readonly,
-
-			Metadata:    true,
-			ContentType: true,
-		}
-	})
-
-	Context("defaults", lint.Lint(&opts))
-})
-
-// ------------------------------------------------------------------------
-
-func TestSuite(t *testing.T) {
-	if err := sandboxCheck(); err != nil {
-		t.Skipf("skipping test, no sandbox access: %v", err)
-		return
-	}
-
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "bfs/bfsgs")
-}
-
-func sandboxCheck() error {
-	ctx := context.Background()
-	b, err := bfsgs.New(ctx, bucketName, nil)
+	prefix := "x/" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	bucket, err := bfsgs.New(t.Context(), bucketName, &bfsgs.Config{Prefix: prefix})
 	if err != nil {
-		return err
+		t.Fatal("Unexpected error", err)
 	}
-	defer b.Close()
+	defer bucket.Close()
 
-	if _, err := b.Head(ctx, "____"); err != bfs.ErrNotFound {
-		return err
-	}
-	return nil
+	supports := lint.Supports{ContentType: true, Metadata: true}
+	t.Run("common", func(t *testing.T) {
+		lint.Common(t, bucket, supports)
+	})
+	t.Run("slow", func(t *testing.T) {
+		lint.Slow(t, bucket, supports)
+	})
 }
-
-var _ = AfterSuite(func() {
-	ctx := context.Background()
-	b, err := bfsgs.New(ctx, bucketName, &bfsgs.Config{Prefix: "x/"})
-	Expect(err).NotTo(HaveOccurred())
-	defer b.Close()
-
-	it, err := b.Glob(ctx, "**")
-	Expect(err).NotTo(HaveOccurred())
-	defer it.Close()
-
-	for it.Next() {
-		Expect(b.Remove(ctx, it.Name())).To(Succeed())
-	}
-	Expect(it.Error()).NotTo(HaveOccurred())
-})
 
 func TestBucket_Copy_predefinedACL(t *testing.T) {
 	var acl string
@@ -94,7 +42,7 @@ func TestBucket_Copy_predefinedACL(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	b, err := bfsgs.New(context.Background(), "bucket", &bfsgs.Config{
+	b, err := bfsgs.New(t.Context(), "bucket", &bfsgs.Config{
 		PredefinedACL: "publicRead",
 		Options:       []option.ClientOption{option.WithEndpoint(srv.URL), option.WithoutAuthentication()},
 	})
@@ -106,10 +54,32 @@ func TestBucket_Copy_predefinedACL(t *testing.T) {
 	copier := b.(interface {
 		Copy(context.Context, string, string) error
 	})
-	if err := copier.Copy(context.Background(), "src.txt", "dst.txt"); err == nil {
+	if err := copier.Copy(t.Context(), "src.txt", "dst.txt"); err == nil {
 		t.Fatal("Expected an error")
 	}
 	if exp := "publicRead"; acl != exp {
 		t.Errorf("Expected %q, got %q", exp, acl)
+	}
+}
+
+// skipWithoutBucket skips the test without access to the test bucket.
+func skipWithoutBucket(t *testing.T) {
+	t.Helper()
+
+	b, err := bfsgs.New(t.Context(), bucketName, nil)
+	if err != nil {
+		t.Skip("skipping test, no sandbox access:", err)
+	}
+	defer b.Close()
+
+	// Head returns ErrNotFound for a missing bucket too, a listing does not.
+	it, err := b.Glob(t.Context(), "____")
+	if err == nil {
+		it.Next()
+		err = it.Error()
+		_ = it.Close()
+	}
+	if err != nil {
+		t.Skip("skipping test, no sandbox access:", err)
 	}
 }

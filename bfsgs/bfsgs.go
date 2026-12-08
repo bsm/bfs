@@ -29,7 +29,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/storage"
-	doublestar "github.com/bmatcuk/doublestar/v3"
+	"github.com/bmatcuk/doublestar/v4"
 	"github.com/bsm/bfs"
 	"github.com/bsm/bfs/internal"
 	giterator "google.golang.org/api/iterator"
@@ -50,7 +50,7 @@ func init() {
 			conf.Options = append(conf.Options, option.WithScopes(strings.Split(s, ",")...))
 		}
 		if s := query.Get("credentials"); s != "" {
-			conf.Options = append(conf.Options, option.WithCredentialsFile(s))
+			conf.Options = append(conf.Options, option.WithCredentialsFile(s)) //nolint:staticcheck // TODO: move to option.WithAuthCredentialsFile
 		}
 		if s := query.Get("acl"); s != "" {
 			conf.PredefinedACL = s

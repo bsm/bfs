@@ -31,7 +31,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bmatcuk/doublestar/v3"
+	"github.com/bmatcuk/doublestar/v4"
 	"github.com/bsm/bfs"
 	"github.com/bsm/bfs/internal"
 	"github.com/kr/fs"
@@ -201,6 +201,9 @@ func (b *bucket) Open(ctx context.Context, name string) (bfs.Reader, error) {
 	if err != nil {
 		_ = file.Close()
 		return nil, normError(err)
+	} else if info.IsDir() {
+		_ = file.Close()
+		return nil, bfs.ErrNotFound
 	}
 
 	// Use file size to ensure limited read and avoid EOFs
@@ -229,11 +232,18 @@ func (b *bucket) Remove(ctx context.Context, name string) error {
 		return err
 	}
 
-	err := normError(b.client.Remove(b.withPrefix(name)))
-	if err != nil && err != bfs.ErrNotFound {
-		return err
+	fullName := b.withPrefix(name)
+	err := normError(b.client.Remove(fullName))
+	if err == nil || err == bfs.ErrNotFound {
+		return nil
 	}
-	return nil
+
+	// A directory is not an object, so there is nothing to remove. sftp
+	// tries to remove it as an empty dir and fails if it has files.
+	if info, serr := b.client.Stat(fullName); serr == nil && info.IsDir() {
+		return nil
+	}
+	return err
 }
 
 // Close implements bfs.Bucket.
@@ -469,11 +479,9 @@ func (it *matchesIterator) Next() bool {
 // --------------------------------------------------------
 
 func normError(err error) error {
-	switch err {
-	case os.ErrNotExist:
+	// sftp wraps it in a *fs.PathError since v1.13.7.
+	if errors.Is(err, os.ErrNotExist) {
 		return bfs.ErrNotFound
-	case nil:
-		return nil
 	}
 	return err
 }
