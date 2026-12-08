@@ -3,6 +3,8 @@ package bfs
 import (
 	"bytes"
 	"context"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,6 +37,10 @@ func (b *InMem) Glob(_ context.Context, pattern string) (Iterator, error) {
 			matches = append(matches, b.objects[key])
 		}
 	}
+	// Sort by name: map order is random, results should be stable.
+	slices.SortFunc(matches, func(a, b *inMemObject) int {
+		return strings.Compare(a.info.Name, b.info.Name)
+	})
 	return &inMemIterator{entries: matches, pos: -1}, nil
 }
 

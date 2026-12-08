@@ -1,6 +1,6 @@
 // Package bfsscp abstracts an SSH/SCP workflow
 //
-// When imported, it registers both `scp://` and `ssh://` global scheme resolver and can be used like:
+// When imported, it registers a global `scp://` scheme resolver and can be used like:
 //
 //	import (
 //	  "github.com/bsm/bfs"
@@ -10,7 +10,7 @@
 //
 //	func main() {
 //	  ctx := context.TODO()
-//	  b, _ := bfs.Connect(ctx, "ssh://user:pass@hostname:22/path/to/root?tmpdir=%2Fcustom%2Ftmp")
+//	  b, _ := bfs.Connect(ctx, "scp://user:pass@hostname:22/path/to/root?tmpdir=%2Fcustom%2Ftmp")
 //	  f, _ := b.Open(ctx, "file/within/root.txt")
 //	  ...
 //	}
@@ -22,6 +22,7 @@ package bfsscp
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/url"
 	"os"
@@ -67,6 +68,10 @@ type Config struct {
 	Prefix string
 	// A custom temp dir.
 	TempDir string
+	// HostKeyCallback checks the server's host key, for example one from
+	// golang.org/x/crypto/ssh/knownhosts. When nil, any host key is
+	// accepted, which is open to man-in-the-middle attacks.
+	HostKeyCallback ssh.HostKeyCallback
 }
 
 func (c *Config) norm() error {
@@ -97,12 +102,17 @@ func New(address string, cfg *Config) (bfs.Bucket, error) {
 		return nil, err
 	}
 
+	hostKeyCallback := config.HostKeyCallback
+	if hostKeyCallback == nil {
+		hostKeyCallback = ssh.InsecureIgnoreHostKey()
+	}
+
 	sshConfig := &ssh.ClientConfig{
-		User: cfg.Username,
+		User: config.Username,
 		Auth: []ssh.AuthMethod{
-			ssh.Password(cfg.Password),
+			ssh.Password(config.Password),
 		},
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: hostKeyCallback,
 	}
 
 	conn, err := ssh.Dial("tcp", address, sshConfig)
@@ -129,6 +139,10 @@ func (b *bucket) withPrefix(name string) string {
 	return internal.WithinNamespace(b.config.Prefix, name)
 }
 
+func (b *bucket) stripPrefix(name string) string {
+	return strings.TrimPrefix(name, b.config.Prefix)
+}
+
 // Glob implements bfs.Bucket.
 func (b *bucket) Glob(ctx context.Context, pattern string) (bfs.Iterator, error) {
 	// quick sanity check
@@ -136,16 +150,24 @@ func (b *bucket) Glob(ctx context.Context, pattern string) (bfs.Iterator, error)
 		return nil, err
 	}
 
-	// Need to walk the tree for global pattern
-	if strings.Contains(pattern, "**") {
-		// create a new walker iterator
+	// sftp's own Glob has no "**" or "{a,b}", so walk the tree below the
+	// pattern's fixed leading dirs ("logs/2024/" in "logs/2024/**") and
+	// match each name.
+	if strings.Contains(pattern, "**") || strings.Contains(pattern, "{") {
+		static := pattern[:strings.IndexAny(pattern, "*?[{\\")]
+		root := b.withPrefix(static[:strings.LastIndex(static, "/")+1])
+		if root == "" {
+			root = "."
+		}
 		return &walkerIterator{
-			w:            b.client.Walk(b.withPrefix("/")),
+			w:            b.client.Walk(root),
+			bucket:       b,
+			pattern:      pattern,
 			infoIterator: infoIterator{ctx: ctx},
 		}, nil
 	}
 
-	return newMatchesIterator(ctx, b.client, b.withPrefix(pattern))
+	return newMatchesIterator(ctx, b, b.withPrefix(pattern))
 }
 
 // Head implements bfs.Bucket.
@@ -157,6 +179,8 @@ func (b *bucket) Head(ctx context.Context, name string) (*bfs.MetaInfo, error) {
 	info, err := b.client.Stat(b.withPrefix(name))
 	if err != nil {
 		return nil, normError(err)
+	} else if info.IsDir() {
+		return nil, bfs.ErrNotFound
 	}
 
 	return &bfs.MetaInfo{
@@ -280,6 +304,7 @@ func (w *writer) Commit() error {
 			return
 		}
 		_, err = io.Copy(sf, file)
+		err = multierr.Combine(err, sf.Close())
 	})
 	return err
 }
@@ -304,14 +329,15 @@ func (r *reader) Read(out []byte) (int, error) {
 
 type infoIterator struct {
 	ctx  context.Context
+	name string // relative to the prefix
 	info os.FileInfo
 	err  error
 }
 
 // Name returns the current name.
 func (it *infoIterator) Name() string {
-	if f := it.info; f != nil {
-		return f.Name()
+	if it.info != nil {
+		return it.name
 	}
 	return ""
 }
@@ -347,7 +373,9 @@ func (it *infoIterator) Close() error {
 
 type walkerIterator struct {
 	infoIterator
-	w *fs.Walker
+	w       *fs.Walker
+	bucket  *bucket
+	pattern string
 }
 
 // Next advances the cursor to the next position.
@@ -356,23 +384,34 @@ func (it *walkerIterator) Next() bool {
 		return false
 	}
 
-	if err := it.ctx.Err(); err != nil {
-		it.err = err
-		return false
-	}
-
 	it.info = nil
-
-	if it.w.Step() {
-		it.info = it.w.Stat()
-		if it.info == nil || it.info.IsDir() {
-			return it.Next()
+	for it.w.Step() {
+		if err := it.ctx.Err(); err != nil {
+			it.err = err
+			return false
 		}
 
-		return true
-	}
+		if err := it.w.Err(); errors.Is(err, os.ErrNotExist) {
+			continue // the prefix dir does not exist (yet)
+		} else if err != nil {
+			it.err = err
+			return false
+		}
 
-	it.err = it.w.Err()
+		info := it.w.Stat()
+		if info == nil || info.IsDir() {
+			continue
+		}
+
+		name := it.bucket.stripPrefix(it.w.Path())
+		if ok, err := doublestar.Match(it.pattern, name); err != nil {
+			it.err = err
+			return false
+		} else if ok {
+			it.name, it.info = name, info
+			return true
+		}
+	}
 	return false
 }
 
@@ -380,19 +419,19 @@ func (it *walkerIterator) Next() bool {
 
 type matchesIterator struct {
 	infoIterator
-	client  *sftp.Client
+	bucket  *bucket
 	matches []string
 	pos     int
 }
 
-func newMatchesIterator(ctx context.Context, client *sftp.Client, pattern string) (*matchesIterator, error) {
-	matches, err := client.Glob(pattern)
+func newMatchesIterator(ctx context.Context, b *bucket, pattern string) (*matchesIterator, error) {
+	matches, err := b.client.Glob(pattern)
 	if err != nil {
 		return nil, err
 	}
 
 	return &matchesIterator{
-		client:       client,
+		bucket:       b,
 		matches:      matches,
 		pos:          -1,
 		infoIterator: infoIterator{ctx: ctx},
@@ -415,10 +454,11 @@ func (it *matchesIterator) Next() bool {
 		return false
 	}
 
-	it.info, it.err = it.client.Stat(it.matches[it.pos])
+	it.info, it.err = it.bucket.client.Stat(it.matches[it.pos])
 	if it.err != nil {
 		return false
 	}
+	it.name = it.bucket.stripPrefix(it.matches[it.pos])
 	if it.info == nil || it.info.IsDir() {
 		return it.Next()
 	}

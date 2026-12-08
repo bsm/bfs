@@ -28,8 +28,11 @@ func WriteObject(ctx context.Context, bucket Bucket, name string, data []byte, o
 }
 
 // CopyObject is a quick helper to copy objects within the same bucket.
+// A native copy keeps the source attributes, so it is only used when dstOpts
+// set none.
 func CopyObject(ctx context.Context, bucket Bucket, src, dst string, dstOpts *WriteOptions) error {
-	if b, ok := bucket.(supportsCopy); ok {
+	noOpts := dstOpts.GetContentType() == "" && len(dstOpts.GetMetadata()) == 0
+	if b, ok := bucket.(supportsCopy); ok && noOpts {
 		return b.Copy(ctx, src, dst)
 	}
 
@@ -46,6 +49,11 @@ func CopyObject(ctx context.Context, bucket Bucket, src, dst string, dstOpts *Wr
 	defer w.Discard()
 
 	if _, err := io.Copy(w, r); err != nil {
+		return err
+	}
+	// Close the reader before Commit: FTP has one control connection, and
+	// Stor fails while the reply to Retr is still unread.
+	if err := r.Close(); err != nil {
 		return err
 	}
 	return w.Commit()

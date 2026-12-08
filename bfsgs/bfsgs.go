@@ -77,6 +77,7 @@ func (c *Config) norm() error {
 }
 
 type bucket struct {
+	client *storage.Client
 	bucket *storage.BucketHandle
 	config *Config
 }
@@ -97,6 +98,7 @@ func New(ctx context.Context, name string, cfg *Config) (bfs.Bucket, error) {
 	}
 
 	return &bucket{
+		client: client,
 		bucket: client.Bucket(name),
 		config: config,
 	}, nil
@@ -181,14 +183,16 @@ func (b *bucket) Remove(ctx context.Context, name string) error {
 
 // Copy supports copying of objects within the bucket.
 func (b *bucket) Copy(ctx context.Context, src, dst string) error {
-	_, err := b.bucket.Object(b.withPrefix(dst)).CopierFrom(
+	c := b.bucket.Object(b.withPrefix(dst)).CopierFrom(
 		b.bucket.Object(b.withPrefix(src)),
-	).Run(ctx)
+	)
+	c.PredefinedACL = b.config.PredefinedACL
+	_, err := c.Run(ctx)
 	return err
 }
 
 // Close implements bfs.Bucket.
-func (*bucket) Close() error { return nil }
+func (b *bucket) Close() error { return b.client.Close() }
 
 // --------------------------------------------------------------------
 

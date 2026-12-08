@@ -10,7 +10,7 @@
 //
 //	func main() {
 //	  ctx := context.TODO()
-//	  b, _ := bfs.Connect(ctx, "s3://bucket/a&acl=MY_ACL")
+//	  b, _ := bfs.Connect(ctx, "s3://bucket/a?acl=MY_ACL")
 //	  f, _ := b.Open(ctx, "b/c.txt") // opens s3://bucket/a/b/c.txt
 //	  ...
 //	}
@@ -35,7 +35,6 @@ import (
 	"io"
 	"net/url"
 	"os"
-	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -92,7 +91,7 @@ func init() {
 			}
 			opts = append(opts, config.WithRetryer(func() aws.Retryer {
 				return retry.NewStandard(func(o *retry.StandardOptions) {
-					o.MaxAttempts = int(maxRetries)
+					o.MaxAttempts = int(maxRetries) + 1 // MaxAttempts counts the first try
 				})
 			}))
 		}
@@ -282,7 +281,13 @@ func (b *bucket) Remove(ctx context.Context, name string) error {
 
 // Copy supports copying of objects within the bucket.
 func (b *bucket) Copy(ctx context.Context, src, dst string) error {
-	source := path.Join("/", b.bucket, b.withPrefix(src))
+	// CopySource is sent as a raw header and must be URL-encoded.
+	segments := strings.Split(b.withPrefix(src), "/")
+	for i, s := range segments {
+		segments[i] = strings.ReplaceAll(url.PathEscape(s), "+", "%2B")
+	}
+	source := b.bucket + "/" + strings.Join(segments, "/")
+
 	_, err := b.CopyObject(ctx, &s3.CopyObjectInput{
 		Bucket:               aws.String(b.bucket),
 		CopySource:           aws.String(source),
@@ -411,10 +416,10 @@ type iterator struct {
 	paginator *s3.ListObjectsV2Paginator
 	pattern   string
 
-	err  error
-	last bool // indicates last page
-	pos  int
-	page []object
+	err    error
+	closed bool
+	pos    int
+	page   []object
 }
 
 type object struct {
@@ -424,7 +429,7 @@ type object struct {
 }
 
 func (i *iterator) Close() error {
-	i.last = true
+	i.closed = true
 	i.pos = len(i.page)
 	return nil
 }
@@ -451,7 +456,7 @@ func (i *iterator) ModTime() time.Time {
 }
 
 func (i *iterator) Next() bool {
-	if i.err != nil {
+	if i.err != nil || i.closed {
 		return false
 	}
 

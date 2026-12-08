@@ -2,6 +2,8 @@ package bfsgs_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"testing"
 	"time"
@@ -9,6 +11,7 @@ import (
 	"github.com/bsm/bfs"
 	"github.com/bsm/bfs/bfsgs"
 	"github.com/bsm/bfs/testdata/lint"
+	"google.golang.org/api/option"
 
 	. "github.com/bsm/ginkgo/v2"
 	. "github.com/bsm/gomega"
@@ -82,3 +85,31 @@ var _ = AfterSuite(func() {
 	}
 	Expect(it.Error()).NotTo(HaveOccurred())
 })
+
+func TestBucket_Copy_predefinedACL(t *testing.T) {
+	var acl string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		acl = r.URL.Query().Get("destinationPredefinedAcl")
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	b, err := bfsgs.New(context.Background(), "bucket", &bfsgs.Config{
+		PredefinedACL: "publicRead",
+		Options:       []option.ClientOption{option.WithEndpoint(srv.URL), option.WithoutAuthentication()},
+	})
+	if err != nil {
+		t.Fatal("Unexpected error", err)
+	}
+	defer b.Close()
+
+	copier := b.(interface {
+		Copy(context.Context, string, string) error
+	})
+	if err := copier.Copy(context.Background(), "src.txt", "dst.txt"); err == nil {
+		t.Fatal("Expected an error")
+	}
+	if exp := "publicRead"; acl != exp {
+		t.Errorf("Expected %q, got %q", exp, acl)
+	}
+}

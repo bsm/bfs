@@ -2,6 +2,8 @@ package bfsscp_test
 
 import (
 	"context"
+	"errors"
+	"net"
 	"strconv"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/bsm/bfs/testdata/lint"
 	. "github.com/bsm/ginkgo/v2"
 	. "github.com/bsm/gomega"
+	"golang.org/x/crypto/ssh"
 )
 
 const (
@@ -62,7 +65,58 @@ var _ = Describe("Bucket", func() {
 	})
 
 	Context("defaults", lint.Lint(&opts))
+
+	It("should glob names relative to the prefix", func() {
+		subject := opts.Subject
+		Expect(bfs.WriteObject(ctx, subject, "top.txt", nil, nil)).To(Succeed())
+		Expect(bfs.WriteObject(ctx, subject, "logs/a.log", nil, nil)).To(Succeed())
+		Expect(bfs.WriteObject(ctx, subject, "cfg/x.json", nil, nil)).To(Succeed())
+
+		Expect(glob(subject, "**/*.log")).To(ConsistOf("logs/a.log"))
+		Expect(glob(subject, "{top,cfg/x}.*")).To(ConsistOf("top.txt", "cfg/x.json"))
+		Expect(glob(subject, "*/*")).To(ConsistOf("logs/a.log", "cfg/x.json"))
+
+		for _, name := range glob(subject, "logs/**") {
+			Expect(subject.Remove(ctx, name)).To(Succeed())
+		}
+		Expect(glob(subject, "**")).To(ConsistOf("top.txt", "cfg/x.json"))
+	})
+
+	It("should not head directories", func() {
+		Expect(bfs.WriteObject(ctx, opts.Subject, "dir/a.txt", nil, nil)).To(Succeed())
+
+		_, err := opts.Subject.Head(ctx, "dir")
+		Expect(err).To(Equal(bfs.ErrNotFound))
+	})
+
+	It("should not panic without a config", func() {
+		Expect(func() { _, _ = bfsscp.New(serverAddr, nil) }).NotTo(Panic())
+	})
+
+	It("should check host keys", func() {
+		_, err := bfsscp.New(serverAddr, &bfsscp.Config{
+			Username: "root",
+			Password: "root",
+			HostKeyCallback: func(string, net.Addr, ssh.PublicKey) error {
+				return errors.New("unknown host")
+			},
+		})
+		Expect(err).To(MatchError(ContainSubstring("unknown host")))
+	})
 })
+
+func glob(b bfs.Bucket, pattern string) []string {
+	it, err := b.Glob(context.Background(), pattern)
+	Expect(err).NotTo(HaveOccurred())
+	defer it.Close()
+
+	var names []string
+	for it.Next() {
+		names = append(names, it.Name())
+	}
+	Expect(it.Error()).NotTo(HaveOccurred())
+	return names
+}
 
 // ------------------------------------------------------------------------
 
