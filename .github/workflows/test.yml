@@ -65,17 +65,13 @@ jobs:
   s3-test:
     runs-on: ubuntu-latest
     services:
-      localstack:
-        image: localstack/localstack:stable
+      s3mock:
+        image: adobe/s3mock:5
         env:
-          LS_LOG: warn
-          SERVICES: s3
+          COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: bfs-s3-test
         ports:
-          - 4566:4566
+          - 4566:9090
     steps:
-      - uses: actions/checkout@v5
-      - run: |
-          python3 ./bfss3/testdata/init-s3.py
       - uses: bsm/misc/.github/actions/test-go@main
         with:
           working-directory: bfss3

@@ -1,9 +1,7 @@
 services:
-  localstack:
-    image: localstack/localstack:stable
+  s3mock:
+    image: adobe/s3mock:5
     environment:
-      - LS_LOG=warn
+      - COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS=bfs-s3-test
     ports:
-      - "127.0.0.1:4566:4566"
-    volumes:
-      - "./init-s3.py:/etc/localstack/init/ready.d/init-s3.py"
+      - "127.0.0.1:4566:9090"
