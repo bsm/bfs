@@ -152,8 +152,8 @@ func (b *bucket) Head(_ context.Context, name string) (*bfs.MetaInfo, error) {
 		if ent.Type == ftp.EntryTypeFile && ent.Name == base {
 			return &bfs.MetaInfo{
 				Name:    name,
-				Size:    int64(entries[0].Size),
-				ModTime: entries[0].Time,
+				Size:    int64(ent.Size),
+				ModTime: ent.Time,
 			}, nil
 		}
 	}
@@ -172,7 +172,7 @@ func (b *bucket) Open(_ context.Context, name string) (bfs.Reader, error) {
 
 // Create implements bfs.Bucket.
 func (b *bucket) Create(ctx context.Context, name string, opts *bfs.WriteOptions) (bfs.Writer, error) {
-	f, err := os.CreateTemp("", "bfs-ftp")
+	f, err := os.CreateTemp(b.config.TempDir, "bfs-ftp")
 	if err != nil {
 		return nil, err
 	}
@@ -235,6 +235,11 @@ func (b *bucket) globDir(ctx context.Context, pattern string, dir string, subdir
 	// split into files and dir subdirs
 	files := entries[:0]
 	for _, ent := range entries {
+		// Some servers list "." and "..". Following them lists the same
+		// dir again and again, or leaves the prefix.
+		if ent.Name == "." || ent.Name == ".." {
+			continue
+		}
 
 		ent.Name = path.Join(dir, ent.Name)
 		switch ent.Type {

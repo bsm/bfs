@@ -31,6 +31,29 @@ var _ = Describe("Bucket", func() {
 	})
 
 	Context("defaults", lint.Lint(&opts))
+
+	It("should head the requested file", func() {
+		ctx := context.Background()
+		Expect(bfs.WriteObject(ctx, opts.Subject, "a.txt", []byte("a"), nil)).To(Succeed())
+		Expect(bfs.WriteObject(ctx, opts.Subject, "b.txt", []byte("bbbbb"), nil)).To(Succeed())
+
+		info, err := opts.Subject.Head(ctx, "b.txt")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(info.Size).To(Equal(int64(5)))
+	})
+
+	It("should buffer writes in tmpdir", func() {
+		dir := GinkgoT().TempDir()
+		subject, err := bfsftp.New(serverAddr, &bfsftp.Config{TempDir: dir, Username: "ftpuser", Password: "ftppass"})
+		Expect(err).NotTo(HaveOccurred())
+		defer subject.Close()
+
+		w, err := subject.Create(context.Background(), "x/tmpdir.txt", nil)
+		Expect(err).NotTo(HaveOccurred())
+		defer w.Discard()
+
+		Expect(w.(interface{ Name() string }).Name()).To(HavePrefix(dir))
+	})
 })
 
 // ------------------------------------------------------------------------
